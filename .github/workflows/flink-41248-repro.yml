@@ -109,6 +109,10 @@ on:
         description: "Extra JVM flags appended to flink.surefire.baseArgLine in pom.xml. Default pins the direct ceiling at the original 1610612736 bytes and disables the System.gc() rescue inside Bits.reserveMemory. Set to the empty string to run with no stress at all."
         default: "-XX:MaxDirectMemorySize=1536m -XX:+DisableExplicitGC"
         type: string
+      drop_surefire_tcp:
+        description: "Remove the <forkNode> element so surefire talks to its forks over pipes instead of TCP. Under a pinned ceiling the surefire socket is a constant direct-buffer consumer and tends to be the allocation that dies first (sun.nio.ch.Util.getTemporaryDirectBuffer), masking Flink. Removing it leaves Netty's shuffle as the dominant consumer, which is the victim in the original report."
+        default: true
+        type: boolean
 
 permissions: read-all
 
@@ -243,29 +247,43 @@ jobs:
       # option: --add-opens". flink.XmxITCase is a single token, so that one is
       # safe to pass as -D.
       - name: "Apply stress JVM flags"
-        if: ${{ inputs.stress_flags != '' || inputs.itcase_xmx != '' }}
+        if: ${{ inputs.stress_flags != '' || inputs.itcase_xmx != '' || inputs.drop_surefire_tcp }}
         working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
         shell: bash
         env:
           STRESS_FLAGS: ${{ inputs.stress_flags }}
           ITCASE_XMX: ${{ inputs.itcase_xmx }}
+          DROP_TCP: ${{ inputs.drop_surefire_tcp }}
         run: |
           set -o errexit
-          if [ -n "$STRESS_FLAGS" ]; then
-            python3 - "$STRESS_FLAGS" <<'PY'
-          import re, sys
-          flags = sys.argv[1]
+          python3 - "$STRESS_FLAGS" "$DROP_TCP" <<'PY'
+          import sys
+          flags, drop_tcp = sys.argv[1], sys.argv[2] == "true"
           p = "pom.xml"
           s = open(p).read()
-          tag = "<flink.surefire.baseArgLine>"
-          assert s.count(tag) == 1, "expected exactly one %s" % tag
-          s = s.replace(tag, tag + flags + " ", 1)
+
+          if flags:
+              tag = "<flink.surefire.baseArgLine>"
+              assert s.count(tag) == 1, "expected exactly one %s" % tag
+              s = s.replace(tag, tag + flags + " ", 1)
+
+          if drop_tcp:
+              # Flink explicitly opts into TCP fork communication. Dropping the
+              # element makes surefire fall back to its default pipe-based
+              # channel, which removes sun.nio.ch direct-buffer allocations from
+              # the fork and stops surefire winning the race to the full ceiling.
+              needle = ('<forkNode implementation='
+                        '"org.apache.maven.plugin.surefire.extensions.SurefireForkNodeFactory"/>')
+              assert s.count(needle) == 1, "expected exactly one forkNode element"
+              s = s.replace(needle, "<!-- forkNode removed for FLINK-41248 repro -->", 1)
+
           open(p, "w").write(s)
           PY
-          fi
           echo "--- effective ITCase JVM settings ---"
           grep -n "flink.surefire.baseArgLine>" pom.xml
           grep -n "<flink.XmxITCase>" pom.xml
+          echo "--- surefire fork channel ---"
+          grep -n "forkNode\|FLINK-41248 repro" pom.xml | head -3
           if [ -n "$ITCASE_XMX" ]; then
             echo "MAVEN_ARGS=-Dmaven.repo.local=/root/.m2/repository -Dflink.XmxITCase=$ITCASE_XMX" >> "$GITHUB_ENV"
             echo "flink.XmxITCase will be overridden to $ITCASE_XMX via -D (single token, safe)"
