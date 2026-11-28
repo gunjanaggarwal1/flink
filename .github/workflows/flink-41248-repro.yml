@@ -395,14 +395,41 @@ jobs:
         if: ${{ always() && inputs.scope == 'module' && steps.test-run.outputs.debug-files-output-dir != '' }}
         shell: bash
         run: |
+          # No "set -e"/"set -o pipefail" here. grep exits 1 when it matches
+          # nothing, and piping grep into head raises SIGPIPE (exit 141), which
+          # previously made this step report "failure" on runs that had in fact
+          # reproduced the bug.
           DIR="${{ steps.test-run.outputs.debug-files-output-dir }}"
-          if grep -rqs "direct buffer memory" "$DIR"; then
+
+          echo "== raw direct-memory OOMs =="
+          grep -rhos "Cannot reserve [0-9]* bytes of direct buffer memory (allocated: [0-9]*, limit: [0-9]*)" "$DIR" | sort -u
+
+          # Flink's own OOM enrichment (ExceptionUtils.updateDetailMessageOfThrowable)
+          # reflects into Throwable.detailMessage. flink-tests opens java.base/java.util
+          # and java.base/java.io but NOT java.base/java.lang, so under Java 17 that
+          # reflection throws InaccessibleObjectException and REPLACES the original
+          # OutOfMemoryError. Those stacks are direct-memory OOMs too - isDirectOutOfMemoryError
+          # must have returned true for the enrichment to be attempted at all.
+          MASKED=$(grep -rlos "tryEnrichOutOfMemoryError" "$DIR" | wc -l)
+          echo "== masked OOMs (InaccessibleObjectException via tryEnrichOutOfMemoryError) =="
+          echo "files containing a masked OOM: $MASKED"
+          grep -rhos "at org.apache.flink.core.memory.MemorySegmentFactory.allocateDirectMemory([^)]*)" "$DIR" | sort | uniq -c
+
+          echo "== which subsystem was the OOM victim =="
+          for VICTIM in PartitionRequestQueue NetworkBufferPool IovArray NIOServerCnxnFactory; do
+            N=$(grep -rhos "$VICTIM" "$DIR" | wc -l)
+            echo "  $VICTIM: $N"
+          done
+
+          echo "== affected UnalignedCheckpointRescaleITCase cases =="
+          grep -rhos "UnalignedCheckpointRescaleITCase.shouldRescaleUnalignedCheckpoint\[[^]]*\]" "$DIR" | sort -u
+
+          if grep -rqs "direct buffer memory" "$DIR" || [ "$MASKED" -gt 0 ]; then
             echo "::warning title=Reproduced::Direct-memory OOM hit on run ${{ matrix.run }}"
-            grep -rhos "Cannot reserve [0-9]* bytes of direct buffer memory (allocated: [0-9]*, limit: [0-9]*)" "$DIR" | sort -u
-            grep -rhos "UnalignedCheckpointRescaleITCase.shouldRescaleUnalignedCheckpoint\[[^]]*\]" "$DIR" | sort -u | head -5
           else
             echo "No direct-memory OOM in run ${{ matrix.run }}."
           fi
+          exit 0
 
 
       - name: "Post-process build artifacts"
