@@ -395,10 +395,15 @@ jobs:
         if: ${{ always() && inputs.scope == 'module' && steps.test-run.outputs.debug-files-output-dir != '' }}
         shell: bash
         run: |
-          # No "set -e"/"set -o pipefail" here. grep exits 1 when it matches
-          # nothing, and piping grep into head raises SIGPIPE (exit 141), which
-          # previously made this step report "failure" on runs that had in fact
-          # reproduced the bug.
+          # GitHub invokes "shell: bash" as "bash --noprofile --norc -e -o pipefail",
+          # so the flags come from the interpreter line and a comment cannot turn
+          # them off - they have to be unset explicitly. Without this the step dies
+          # on the first grep that matches nothing (exit 1), or on a grep that hits
+          # an unreadable file under -r (exit 2), and a run that DID reproduce the
+          # bug gets reported as a harness failure.
+          set +e
+          set +o pipefail
+
           DIR="${{ steps.test-run.outputs.debug-files-output-dir }}"
 
           echo "== raw direct-memory OOMs =="
@@ -414,6 +419,12 @@ jobs:
           echo "== masked OOMs (InaccessibleObjectException via tryEnrichOutOfMemoryError) =="
           echo "files containing a masked OOM: $MASKED"
           grep -rhos "at org.apache.flink.core.memory.MemorySegmentFactory.allocateDirectMemory([^)]*)" "$DIR" | sort | uniq -c
+
+          echo "== where the OOM landed =="
+          echo "  NetworkBufferPool at MiniCluster startup (over-stressed, pool cannot even be built):"
+          grep -rhos "Could not allocate enough memory segments for NetworkBufferPool" "$DIR" | wc -l
+          echo "  Netty shuffle transport mid-run (this is the signature in the original report):"
+          grep -rhos "PartitionRequestQueue.*Encountered error while consuming partitions" "$DIR" | wc -l
 
           echo "== which subsystem was the OOM victim =="
           for VICTIM in PartitionRequestQueue NetworkBufferPool IovArray NIOServerCnxnFactory; do
