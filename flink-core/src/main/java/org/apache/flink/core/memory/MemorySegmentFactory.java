@@ -131,11 +131,83 @@ public final class MemorySegmentFactory {
         return allocateOffHeapUnsafeMemory(size, null, NO_OP);
     }
 
+    /**
+     * FLINK-41248 Q5 DIAGNOSTIC - NOT FOR UPSTREAM.
+     *
+     * <p>Answers: at the first direct-memory OOM, was the memory late-reclaimed garbage or still
+     * strongly referenced? Reports the {@code java.nio:type=BufferPool,name=direct} MBean at the
+     * moment of failure, then forces a collection and reports it again. A large drop means the
+     * buffers were unreachable garbage the collector had not got to yet (a reclamation-latency
+     * problem). Little or no drop means they were still referenced (a genuine leak).
+     *
+     * <p>Fires once per JVM so the measurement is taken at the FIRST failure, before the pool is
+     * disturbed by the cascade of later failures.
+     */
+    private static final java.util.concurrent.atomic.AtomicBoolean Q5_REPORTED =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static void reportDirectPoolAroundGc(int failedAllocationSize) {
+        if (!Q5_REPORTED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            final java.lang.management.BufferPoolMXBean direct =
+                    java.lang.management.ManagementFactory.getPlatformMXBeans(
+                                    java.lang.management.BufferPoolMXBean.class)
+                            .stream()
+                            .filter(p -> "direct".equals(p.getName()))
+                            .findFirst()
+                            .orElse(null);
+            if (direct == null) {
+                LOG.warn("FLINK-41248-Q5: no direct BufferPoolMXBean available");
+                return;
+            }
+            final long usedBefore = direct.getMemoryUsed();
+            final long countBefore = direct.getCount();
+            final long capacityBefore = direct.getTotalCapacity();
+
+            final long startNanos = System.nanoTime();
+            System.gc();
+            // A collection only makes the DirectByteBuffers unreachable; the Cleaner that returns
+            // the native memory runs asynchronously on the reference handler thread.
+            try {
+                Thread.sleep(500L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            final long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+
+            final long usedAfter = direct.getMemoryUsed();
+            final long reclaimed = usedBefore - usedAfter;
+            LOG.error(
+                    "FLINK-41248-Q5 first direct OOM (requested {} bytes): "
+                            + "BEFORE used={} count={} capacity={} | "
+                            + "AFTER System.gc()+500ms used={} count={} capacity={} | "
+                            + "reclaimed={} bytes ({}%) in {} ms",
+                    failedAllocationSize,
+                    usedBefore,
+                    countBefore,
+                    capacityBefore,
+                    usedAfter,
+                    direct.getCount(),
+                    direct.getTotalCapacity(),
+                    reclaimed,
+                    usedBefore == 0 ? 0 : (reclaimed * 100 / usedBefore),
+                    elapsedMs);
+        } catch (Throwable t) {
+            // Never let the diagnostic mask the OOM it is diagnosing.
+            LOG.warn("FLINK-41248-Q5 diagnostic failed", t);
+        }
+    }
+
     private static ByteBuffer allocateDirectMemory(int size) {
         //noinspection ErrorNotRethrown
         try {
             return ByteBuffer.allocateDirect(size);
         } catch (OutOfMemoryError outOfMemoryError) {
+            // FLINK-41248 Q5: measure BEFORE tryEnrichTaskManagerError, which on JDK17 throws
+            // InaccessibleObjectException out of this catch block and destroys the original error.
+            reportDirectPoolAroundGc(size);
             // TODO: this error handling can be removed in future,
             // once we find a common way to handle OOM errors in netty threads.
             // Here we enrich it to propagate better OOM message to the receiver
