@@ -86,6 +86,8 @@ import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -127,6 +129,33 @@ public abstract class UnalignedCheckpointTestBase extends TestLogger {
 
     private static final long HEADER = 0xABCDEAFCL << 32;
     private static final long HEADER_MASK = 0xFFFFFFFFL << 32;
+
+    /** Upper bound on the time {@link #reclaimDirectMemory} may spend per test case. */
+    private static final Duration DIRECT_MEMORY_RECLAIM_TIMEOUT = Duration.ofSeconds(10);
+
+    /**
+     * Time granted to the reference handler to run the {@code DirectByteBuffer} cleaners after each
+     * garbage collection. A collection only makes the buffers unreachable; the native memory is
+     * returned asynchronously.
+     */
+    private static final Duration DIRECT_MEMORY_RECLAIM_INTERVAL = Duration.ofMillis(50);
+
+    /**
+     * Direct memory usage above which {@link #reclaimDirectMemory} runs after tearing down a
+     * MiniCluster. Netty's shared pool holds ~144 MB for the whole class and a single cluster adds
+     * at most ~96 MB, so this leaves roughly 900 MB of headroom below the 1.5 GB ceiling while
+     * letting the great majority of cases finish without a collection.
+     */
+    private static final long DIRECT_MEMORY_HIGH_WATER_MARK = 600L << 20;
+
+    /**
+     * Level {@link #reclaimDirectMemory} drains back down to. This is a fixed floor rather than the
+     * usage recorded before the job: once reclamation is conditional, draining only to the pre-job
+     * level would reclaim the finished cluster's buffers but never the backlog accumulated while
+     * the high water mark was not yet reached. Kept above the ~240 MB that Netty and one live
+     * cluster legitimately hold, so reclamation is never asked for memory that is still in use.
+     */
+    private static final long DIRECT_MEMORY_LOW_WATER_MARK = 300L << 20;
 
     @Rule public final TemporaryFolder temp = new TemporaryFolder();
 
@@ -199,11 +228,77 @@ public abstract class UnalignedCheckpointTestBase extends TestLogger {
             }
         } finally {
             miniCluster.after();
+            if (getUsedDirectMemory() > DIRECT_MEMORY_HIGH_WATER_MARK) {
+                reclaimDirectMemory(DIRECT_MEMORY_LOW_WATER_MARK);
+            }
         }
         if (settings.generateCheckpoint) {
             return TestUtils.getMostRecentCompletedCheckpoint(checkpointDir);
         }
         return null;
+    }
+
+    /**
+     * Reclaims the direct memory that the TaskManagers torn down above released, bringing usage
+     * back down to {@code targetUsage}.
+     *
+     * <p>{@code NetworkBufferPool.destroy()} does call {@code MemorySegment#free()}, but segments
+     * obtained from {@code MemorySegmentFactory#allocateUnpooledOffHeapMemory} carry no cleaner, so
+     * {@code free()} only drops the Java reference: the native memory comes back when the backing
+     * {@code DirectByteBuffer} is collected. Every case here allocates 32 MB of network buffers per
+     * TaskManager and discards them seconds later, and some cases run 25 TaskManagers. Meanwhile the
+     * heap stays nearly empty, so a collection rarely happens on its own. Over a full flink-tests
+     * run this pushes tens of GB of direct memory through a ceiling that defaults to {@code -Xmx}
+     * (1.5 GB on CI), and reclamation can fall far enough behind allocation that an unrelated
+     * allocation (the next buffer pool, or a Netty thread on the shuffle path) dies with an
+     * {@code OutOfMemoryError} (FLINK-41248).
+     *
+     * <p>Collecting here bounds this test's own contribution to that backlog instead of waiting for
+     * heap pressure that never arrives. The caller only invokes this once usage has passed {@link
+     * #DIRECT_MEMORY_HIGH_WATER_MARK}, so the great majority of the cases in a class pay nothing.
+     *
+     * <p>Note that {@code System.gc()} is a hint: under {@code -XX:+DisableExplicitGC} this becomes
+     * a no-op and the backlog builds up as before. Flink's CI does not set that flag.
+     */
+    private static void reclaimDirectMemory(long targetUsage) {
+        final Deadline deadline = Deadline.fromNow(DIRECT_MEMORY_RECLAIM_TIMEOUT);
+        final long usedBefore = getUsedDirectMemory();
+        long used = usedBefore;
+        while (used > targetUsage) {
+            if (!deadline.hasTimeLeft()) {
+                LOG.warn(
+                        "Gave up reclaiming direct memory after {}: {} bytes are still held above "
+                                + "the target of {} bytes.",
+                        DIRECT_MEMORY_RECLAIM_TIMEOUT,
+                        used - targetUsage,
+                        targetUsage);
+                return;
+            }
+            System.gc();
+            try {
+                Thread.sleep(DIRECT_MEMORY_RECLAIM_INTERVAL.toMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            final long remaining = getUsedDirectMemory();
+            if (remaining >= used) {
+                // this round freed nothing, so whatever is left is still reachable. Further
+                // rounds would only stall the test.
+                break;
+            }
+            used = remaining;
+        }
+        LOG.debug(
+                "Reclaimed {} bytes of direct memory after tearing down the MiniCluster.",
+                usedBefore - used);
+    }
+
+    private static long getUsedDirectMemory() {
+        return ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class).stream()
+                .filter(pool -> "direct".equals(pool.getName()))
+                .mapToLong(BufferPoolMXBean::getMemoryUsed)
+                .sum();
     }
 
     private StreamGraph getStreamGraph(UnalignedSettings settings, Configuration conf) {
