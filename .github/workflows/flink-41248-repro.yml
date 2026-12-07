@@ -285,8 +285,20 @@ jobs:
           echo "--- surefire fork channel ---"
           grep -n "forkNode\|FLINK-41248 repro" pom.xml | head -3
           if [ -n "$ITCASE_XMX" ]; then
-            echo "MAVEN_ARGS=-Dmaven.repo.local=/root/.m2/repository -Dflink.XmxITCase=$ITCASE_XMX" >> "$GITHUB_ENV"
-            echo "flink.XmxITCase will be overridden to $ITCASE_XMX via -D (single token, safe)"
+            EXTRA="-Dflink.XmxITCase=$ITCASE_XMX"
+            # At class scope the run is driven by -Dtest=<class>. Surefire's "test"
+            # parameter overrides <includes>, so the default-test execution picks the
+            # class up too and runs it a second time under -Xmx${flink.XmxUnitTest}
+            # (768m) instead of the ITCase heap. That fork has a much lower direct
+            # ceiling, so it is not the environment under test. Pin the unit-test heap
+            # to the same value: the class then runs twice per iteration, but both runs
+            # are in the intended JVM. Module scope is untouched and stays identical to
+            # the nightly.
+            if [ "${{ inputs.scope }}" = "class" ]; then
+              EXTRA="$EXTRA -Dflink.XmxUnitTest=$ITCASE_XMX"
+            fi
+            echo "MAVEN_ARGS=-Dmaven.repo.local=/root/.m2/repository $EXTRA" >> "$GITHUB_ENV"
+            echo "overriding heap via -D (single tokens, safe): $EXTRA"
           fi
 
       # ---------------- scope: module (byte-identical to the nightly) --------

@@ -289,9 +289,17 @@ public abstract class UnalignedCheckpointTestBase extends TestLogger {
             }
             used = remaining;
         }
-        LOG.debug(
-                "Reclaimed {} bytes of direct memory after tearing down the MiniCluster.",
-                usedBefore - used);
+        // INFO rather than DEBUG: how often this fires, and how far it gets, is the only
+        // observable evidence that the high water mark is doing anything. A run in which it never
+        // appears either never reached the mark or never reclaimed.
+        LOG.info(
+                "FLINK-41248 reclaimed {} bytes of direct memory after tearing down the "
+                        + "MiniCluster, from {} down to {} (target {}) in {} ms.",
+                usedBefore - used,
+                usedBefore,
+                used,
+                targetUsage,
+                DIRECT_MEMORY_RECLAIM_TIMEOUT.toMillis() - deadline.timeLeft().toMillis());
     }
 
     private static long getUsedDirectMemory() {
