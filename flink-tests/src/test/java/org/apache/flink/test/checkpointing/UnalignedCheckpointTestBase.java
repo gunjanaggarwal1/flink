@@ -157,6 +157,15 @@ public abstract class UnalignedCheckpointTestBase extends TestLogger {
      */
     private static final long DIRECT_MEMORY_LOW_WATER_MARK = 300L << 20;
 
+    /**
+     * Control switch for measuring the fix against itself. Set {@code
+     * -Dflink41248.disableReclaim=true} on the test JVM to keep the probe output but skip the
+     * reclaim, which gives a control arm on the same commit rather than on a separate branch.
+     * Defaults to enabled, so a normal run is unaffected.
+     */
+    private static final boolean RECLAIM_ENABLED =
+            !Boolean.getBoolean("flink41248.disableReclaim");
+
     @Rule public final TemporaryFolder temp = new TemporaryFolder();
 
     @Rule public ErrorCollector collector = new ErrorCollector();
@@ -228,9 +237,18 @@ public abstract class UnalignedCheckpointTestBase extends TestLogger {
             }
         } finally {
             miniCluster.after();
-            if (getUsedDirectMemory() > DIRECT_MEMORY_HIGH_WATER_MARK) {
+            final long usedAfterTeardown = getUsedDirectMemory();
+            if (RECLAIM_ENABLED && usedAfterTeardown > DIRECT_MEMORY_HIGH_WATER_MARK) {
                 reclaimDirectMemory(DIRECT_MEMORY_LOW_WATER_MARK);
             }
+            // stdout, not the logger: surefire captures stdout into the job console, while the
+            // log4j file only reaches an artifact when a run fails. On a green run that file is
+            // never uploaded, so a logger here would be invisible exactly when we need the curve.
+            System.out.println(
+                    "FLINK-41248-probe after-teardown="
+                            + usedAfterTeardown
+                            + " after-reclaim="
+                            + getUsedDirectMemory());
         }
         if (settings.generateCheckpoint) {
             return TestUtils.getMostRecentCompletedCheckpoint(checkpointDir);
