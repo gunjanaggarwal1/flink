@@ -289,7 +289,13 @@ jobs:
           ITERATIONS: ${{ inputs.iterations_per_job }}
           XMX: ${{ inputs.xmx }}
         run: |
-          set -uo pipefail
+          # GitHub invokes `shell: bash` as `bash -e -o pipefail`. maven-utils.sh
+          # probes the CI Maven mirror with `curl --max-time 10 ... | grep ...`
+          # and inspects $? itself, so that pipeline is EXPECTED to fail whenever
+          # the mirror is unreachable. Under errexit that aborts the whole step
+          # ~10s in, before any test runs. Turn both off; the loop below checks
+          # exit codes explicitly.
+          set +e +o pipefail
           ${{ env.FLINK_ENVIRONMENT }}
           source ./tools/ci/maven-utils.sh
 
