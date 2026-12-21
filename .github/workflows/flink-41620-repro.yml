@@ -1,0 +1,387 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# FLINK-41620: NetworkBufferTest.testMultipleLevelRetainedSlice4 fails with
+# OutOfMemoryError: Java heap space.
+# https://issues.apache.org/jira/browse/FLINK-41620
+#
+# Reported against master, from the push run of 2026-11-21, job
+# "Default (Java 17) / Test (module: core)":
+# https://github.com/apache/flink/actions/runs/44840317766/job/136650102861
+#
+#   java.lang.OutOfMemoryError: Java heap space
+#     at MemorySegmentFactory.allocateUnpooledSegment(MemorySegmentFactory.java:102)
+#     at NetworkBufferTest.newBuffer(NetworkBufferTest.java:73)
+#     at AbstractByteBufTest.testMultipleLevelRetainedSliceWithNonRetained(...:4395)
+#     at AbstractByteBufTest.testMultipleLevelRetainedSlice4(...:4041)
+#
+# surfaced by surefire as an engine-level abort rather than a test failure:
+#
+#   org.junit.platform.commons.JUnitException: TestEngine with ID
+#   'junit-jupiter' failed to execute tests
+#
+# ---------------------------------------------------------------------------
+# WHY A PLAIN RE-RUN WILL NOT REPRODUCE THIS
+# ---------------------------------------------------------------------------
+# The mechanism is deterministic, the failure is not.
+#
+# AbstractByteBufTest.newBuffer(int) requests maxCapacity=Integer.MAX_VALUE,
+# and NetworkBufferTest clamps that to MAX_CAPACITY_UPPER_BOUND, so EVERY
+# buffer in the suite is a 64 MiB on-heap byte[] no matter how few bytes were
+# asked for. testMultipleLevelRetainedSlice4 holds six of them, plus the one
+# from @BeforeEach: 7 x 64 MiB = 448 MiB live, in a unit-test fork capped at
+# -Xmx768m (flink.XmxUnitTest). The heap dump from the run above contains
+# exactly six 64 MiB byte[] and nothing else over 3.7 MB.
+#
+# 448 MiB does fit in 768 MiB, which is why the test has passed since 2023.
+# It tipped over once. Each 64 MiB array is a G1 humongous allocation needing
+# 64 contiguous 1 MB regions, so it can fail while plenty of heap is free.
+# That depends on fragmentation left by the ~48 tests that ran before it, so
+# re-running the stage unchanged is unlikely to hit it again.
+#
+# Hence two scopes:
+#
+#   scope=class  (default) - forces the SAME failure deterministically by
+#                 lowering the fork heap. Runs NetworkBufferTest alone, so it
+#                 starts from an unfragmented heap and needs a smaller -Xmx
+#                 than CI did. Fast (~5 min after compile). Use this to see
+#                 and study the failure.
+#
+#   scope=module - the faithful replica: the whole "core" stage exactly as
+#                 ci.yml runs it, at the stock -Xmx768m, repeated N times in
+#                 the hope of hitting the natural event. Slow (~25 min/run)
+#                 and EXPECTED TO MOSTLY PASS. Use this only to measure how
+#                 often it really happens.
+#
+# Everything else is copied from template.flink-ci.yml (compile job + the
+# "core" test job) and ci.yml (the Java 17 caller) so the container, JDK,
+# Maven profile, fork counts and non-root user all match the failing run.
+# The only additions are the scope/xmx inputs, the shard matrix and the
+# detection + heap-dump capture.
+---
+name: "FLINK-41620 repro: master Java 17 'core' NetworkBufferTest heap OOM"
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "class = NetworkBufferTest alone with a forced low heap (deterministic, ~5 min). module = full 'core' stage at the stock 768m (faithful, ~25 min, usually passes)."
+        default: "class"
+        type: choice
+        options: ["class", "module"]
+      xmx:
+        description: "Value for -Dflink.XmxUnitTest. 256m reproduces the OOM reliably for scope=class. Leave EMPTY to keep the pom default of 768m (required for a faithful scope=module run)."
+        default: "256m"
+        type: string
+      jobs_count:
+        description: "Number of parallel jobs."
+        default: "1"
+        type: string
+      iterations_per_job:
+        description: "Runs per job. Total runs = jobs_count x iterations_per_job."
+        default: "3"
+        type: string
+
+permissions: read-all
+
+env:
+  MOUNTED_WORKING_DIR: /__w/flink/flink
+  CONTAINER_LOCAL_WORKING_DIR: /root/flink
+  FLINK_ARTIFACT_DIR: /root/artifact-directory
+  FLINK_ARTIFACT_FILENAME: flink_artifacts.tar.gz
+  MAVEN_REPO_FOLDER: /root/.m2/repository
+  MAVEN_ARGS: -Dmaven.repo.local=/root/.m2/repository
+  DOCKER_IMAGES_CACHE_FOLDER: /root/.docker-cache
+  # from ci.yml, job "default" (Java 17)
+  FLINK_ENVIRONMENT: 'PROFILE="-Djdk17 -Pjava17-target"'
+  FLINK_JDK_VERSION: 17
+  CI_IMAGE: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
+
+jobs:
+  prepare:
+    name: "Prepare run list"
+    runs-on: ubuntu-26.04
+    outputs:
+      run-list: ${{ steps.gen.outputs.list }}
+    steps:
+      - name: "Generate run list"
+        id: gen
+        run: |
+          echo "list=$(seq 1 ${{ inputs.jobs_count }} | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+
+  compile:
+    name: "Compile"
+    runs-on: ubuntu-26.04
+    container:
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
+      options: --init --privileged
+    env:
+      GHA_JOB_TIMEOUT: 240
+    steps:
+      - name: "Flink Checkout"
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: "Initialize job"
+        uses: "./.github/actions/job_init"
+        with:
+          jdk_version: ${{ env.FLINK_JDK_VERSION }}
+          maven_repo_folder: ${{ env.MAVEN_REPO_FOLDER }}
+          source_directory: ${{ env.MOUNTED_WORKING_DIR }}
+          target_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+
+      - name: "Compile Flink"
+        uses: "./.github/actions/run_mvn"
+        timeout-minutes: 240
+        with:
+          working_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+          maven-parameters: "-T 1C test-compile -Dflink.markBundledAsOptional=false -Dfast -Dmaven.source.skip=true"
+          env: "${{ env.FLINK_ENVIRONMENT }}"
+
+      - name: "Collect build artifacts"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: ./tools/ci/create_build_artifact.sh
+
+      - name: "Upload artifacts to make them available in downstream jobs"
+        uses: actions/upload-artifact@v7
+        with:
+          name: repro-41620-build-artifacts-${{ github.run_number }}
+          path: ${{ env.FLINK_ARTIFACT_DIR }}/${{ env.FLINK_ARTIFACT_FILENAME }}
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: "Run ${{ matrix.run }} - ${{ inputs.scope }} (xmx=${{ inputs.xmx || 'default 768m' }})"
+    needs: [prepare, compile]
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.prepare.outputs.run-list) }}
+    container:
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_resolute_v3
+      options: --init --privileged
+      # the /mnt folder is a separate disk mounted to the host filesystem with
+      # more free disk space that can be utilized
+      volumes:
+        - /mnt:/root
+    env:
+      GHA_JOB_TIMEOUT: 240
+    steps:
+      - name: "Flink Checkout"
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            .mvn
+            .scalafmt.conf
+            tools
+
+      - name: "Initialize job"
+        uses: "./.github/actions/job_init"
+        with:
+          jdk_version: ${{ env.FLINK_JDK_VERSION }}
+          maven_repo_folder: ${{ env.MAVEN_REPO_FOLDER }}
+          source_directory: ${{ env.MOUNTED_WORKING_DIR }}
+          target_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+
+      - name: "Set coredump pattern"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: sudo sysctl -w kernel.core_pattern=core.%p
+
+      - name: "Download build artifacts from compile job"
+        uses: actions/download-artifact@v8
+        with:
+          name: repro-41620-build-artifacts-${{ github.run_number }}
+          path: ${{ env.FLINK_ARTIFACT_DIR }}
+
+      - name: "Unpack build artifact"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: ./tools/ci/unpack_build_artifact.sh
+
+      - name: "Try loading Docker images from Cache"
+        id: docker-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.DOCKER_IMAGES_CACHE_FOLDER }}
+          key: core-docker-${{ runner.os }}-${{ hashFiles('**/cache_docker_images.sh', '**/flink-test-utils-parent/**/DockerImageVersions.java') }}
+          restore-keys: core-docker-${{ runner.os }}
+
+      - name: "Load Docker images if not present in cache, yet"
+        if: ${{ !cancelled() && steps.docker-cache.outputs.cache-hit != 'true' }}
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: ./tools/ci/cache_docker_images.sh load
+
+      - name: "Create non-root user for test execution"
+        run: |
+          useradd -m -u 1001 flink
+          echo "flink ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          for sock in /var/run/docker.sock /run/docker.sock; do
+            if [ -e "$sock" ]; then
+              chmod 666 "$sock"
+            fi
+          done
+          mkdir -p \
+            ${{ env.CONTAINER_LOCAL_WORKING_DIR }} \
+            ${{ env.MAVEN_REPO_FOLDER }} \
+            ${{ env.DOCKER_IMAGES_CACHE_FOLDER }}
+          chown -R flink:flink ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+          chown -R flink:flink ${{ env.MAVEN_REPO_FOLDER }}
+          chown -R flink:flink ${{ env.DOCKER_IMAGES_CACHE_FOLDER }}
+
+      # ---------------- scope: module (faithful replica of the CI stage) ----
+      # Byte-identical to template.flink-ci.yml's "Test - core" step, except
+      # that MAVEN_ARGS may carry an -Dflink.XmxUnitTest override.
+      - name: "Apply heap override (module scope)"
+        if: ${{ inputs.scope == 'module' && inputs.xmx != '' }}
+        shell: bash
+        run: echo "MAVEN_ARGS=-Dmaven.repo.local=${{ env.MAVEN_REPO_FOLDER }} -Dflink.XmxUnitTest=${{ inputs.xmx }}" >> "$GITHUB_ENV"
+
+      - name: "Test - core"
+        id: test-run
+        if: ${{ inputs.scope == 'module' }}
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        timeout-minutes: 240
+        env:
+          DOCKER_HOST: unix:///var/run/docker.sock
+        run: |
+          runuser -u flink -- bash -c '${{ env.FLINK_ENVIRONMENT }} PROFILE="$PROFILE -Pgithub-actions" ./tools/ci/uploading_watchdog.sh \
+              ./tools/ci/test_controller.sh core'
+
+      # ---------------- scope: class (forced, deterministic) ----------------
+      # Installs the core module list with -DskipTests exactly as
+      # test_controller.sh does, then runs NetworkBufferTest on its own with
+      # the fork heap lowered. JAVA_TOOL_OPTIONS mirrors test_controller.sh:67
+      # so the .hprof is produced the same way the CI job produced it.
+      - name: "Install flink-runtime dependencies (class scope)"
+        if: ${{ inputs.scope == 'class' }}
+        uses: "./.github/actions/run_mvn"
+        timeout-minutes: 120
+        with:
+          working_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+          maven-parameters: "-Dfast -Pskip-webui-build -DskipTests -T1C -pl flink-runtime -am install"
+          env: "${{ env.FLINK_ENVIRONMENT }}"
+
+      - name: "Test - NetworkBufferTest (class scope)"
+        id: class-run
+        if: ${{ inputs.scope == 'class' }}
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        timeout-minutes: 240
+        # the container's default shell is dash; this script needs bash
+        shell: bash
+        env:
+          ITERATIONS: ${{ inputs.iterations_per_job }}
+          XMX: ${{ inputs.xmx }}
+        run: |
+          set -uo pipefail
+          ${{ env.FLINK_ENVIRONMENT }}
+          source ./tools/ci/maven-utils.sh
+
+          # same flag test_controller.sh exports, so an OOM writes a heap dump
+          export JAVA_TOOL_OPTIONS="-XX:+HeapDumpOnOutOfMemoryError"
+
+          OUT_DIR=/root/repro-logs
+          mkdir -p "$OUT_DIR"
+
+          XMX_ARG=""
+          if [ -n "$XMX" ]; then
+            XMX_ARG="-Dflink.XmxUnitTest=$XMX"
+          fi
+          echo "fork heap: ${XMX:-pom default (768m)}"
+
+          REPRODUCED=0
+          for i in $(seq 1 "$ITERATIONS"); do
+            RUN_DIR="$OUT_DIR/job-${{ matrix.run }}-iteration-${i}"
+            mkdir -p "$RUN_DIR"
+            echo "::group::job ${{ matrix.run }} iteration ${i}/${ITERATIONS}"
+            START=$(date +%s)
+
+            rm -rf flink-runtime/target/surefire-reports
+
+            run_mvn -Dfast -Pskip-webui-build \
+              -Dlog.dir="$RUN_DIR" \
+              -Dlog4j.configurationFile="file://$(pwd)/tools/ci/log4j.properties" \
+              -Dflink.tests.check-segment-multiple-free \
+              $PROFILE -Pgithub-actions \
+              $XMX_ARG \
+              -Dtest=NetworkBufferTest \
+              -DfailIfNoTests=false \
+              -Dsurefire.failIfNoSpecifiedTests=false \
+              -pl flink-runtime test
+            CODE=$?
+
+            echo "::endgroup::"
+            echo "job ${{ matrix.run }} iteration ${i}: exit=${CODE} duration=$(( $(date +%s) - START ))s"
+
+            cp -r flink-runtime/target/surefire-reports "$RUN_DIR/surefire-reports" 2>/dev/null || true
+            find . -maxdepth 3 -name '*.hprof' -exec mv {} "$RUN_DIR/" \; 2>/dev/null || true
+
+            if grep -rqs "OutOfMemoryError" "$RUN_DIR"; then
+              REPRODUCED=$((REPRODUCED + 1))
+              echo "::warning title=Reproduced::Heap OOM on job ${{ matrix.run }} iteration ${i}"
+              grep -rhos "TestEngine with ID 'junit-jupiter' failed to execute tests" "$RUN_DIR" | sort -u
+              grep -rhos "at org.apache.flink.runtime.io.network.buffer.AbstractByteBufTest.testMultipleLevelRetainedSlice[0-9]*(.*)" "$RUN_DIR" | sort -u
+            else
+              # keep failing iterations only
+              rm -rf "$RUN_DIR"
+            fi
+          done
+
+          echo "=========================================================="
+          echo "job ${{ matrix.run }}: heap OOM reproduced in ${REPRODUCED}/${ITERATIONS} runs"
+          echo "=========================================================="
+          if [ "$REPRODUCED" -eq 0 ]; then
+            echo "::error title=Not reproduced::No OOM in ${ITERATIONS} runs. Lower the xmx input and retry."
+            exit 1
+          fi
+
+      # ---------------- shared reporting ------------------------------------
+      - name: "Check for the heap OOM (module scope)"
+        if: ${{ always() && inputs.scope == 'module' && steps.test-run.outputs.debug-files-output-dir != '' }}
+        shell: bash
+        run: |
+          DIR="${{ steps.test-run.outputs.debug-files-output-dir }}"
+          if grep -rqs "TestEngine with ID 'junit-jupiter' failed to execute tests" "$DIR"; then
+            echo "::warning title=Reproduced::Engine-level abort on run ${{ matrix.run }}"
+            grep -rhos "OutOfMemoryError.*" "$DIR" | sort -u | head -5
+            grep -rhos "AbstractByteBufTest.testMultipleLevelRetainedSlice[0-9]*" "$DIR" | sort -u
+          else
+            echo "No OOM in run ${{ matrix.run }} - expected, this is the rare natural event."
+          fi
+
+      - name: "Post-process build artifacts"
+        if: ${{ failure() && steps.test-run.outputs.debug-files-output-dir != '' }}
+        run: find ${{ steps.test-run.outputs.debug-files-output-dir }} -type f -exec rename 's/[:<>|*?]/-/' {} \;
+
+      - name: "Upload build artifacts (module scope)"
+        uses: actions/upload-artifact@v7
+        if: ${{ failure() && inputs.scope == 'module' && steps.test-run.outputs.debug-files-output-dir != '' }}
+        with:
+          name: logs-41620-run-${{ matrix.run }}-${{ github.run_number }}-${{ steps.test-run.outputs.debug-files-name }}
+          path: ${{ steps.test-run.outputs.debug-files-output-dir }}
+          retention-days: 7
+
+      - name: "Upload logs and heap dumps from failing iterations (class scope)"
+        uses: actions/upload-artifact@v7
+        if: ${{ always() && inputs.scope == 'class' }}
+        with:
+          name: logs-41620-class-job-${{ matrix.run }}-${{ github.run_number }}
+          path: /root/repro-logs
+          if-no-files-found: ignore
+          retention-days: 7
