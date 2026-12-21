@@ -87,6 +87,11 @@ on:
         description: "Value for -Dflink.XmxUnitTest. 256m reproduces the OOM reliably for scope=class. Leave EMPTY to keep the pom default of 768m (required for a faithful scope=module run)."
         default: "256m"
         type: string
+      expect:
+        description: "oom = this is a repro run, the job fails if the OOM does NOT appear. pass = this is a fix-verification run, the job fails if the OOM appears or any iteration fails."
+        default: "oom"
+        type: choice
+        options: ["oom", "pass"]
       jobs_count:
         description: "Number of parallel jobs."
         default: "1"
@@ -312,6 +317,7 @@ jobs:
           echo "fork heap: ${XMX:-pom default (768m)}"
 
           REPRODUCED=0
+          FAILED=0
           for i in $(seq 1 "$ITERATIONS"); do
             RUN_DIR="$OUT_DIR/job-${{ matrix.run }}-iteration-${i}"
             mkdir -p "$RUN_DIR"
@@ -334,6 +340,9 @@ jobs:
 
             echo "::endgroup::"
             echo "job ${{ matrix.run }} iteration ${i}: exit=${CODE} duration=$(( $(date +%s) - START ))s"
+            if [ "$CODE" -ne 0 ]; then
+              FAILED=$((FAILED + 1))
+            fi
 
             cp -r flink-runtime/target/surefire-reports "$RUN_DIR/surefire-reports" 2>/dev/null || true
             find . -maxdepth 3 -name '*.hprof' -exec mv {} "$RUN_DIR/" \; 2>/dev/null || true
@@ -350,8 +359,20 @@ jobs:
           done
 
           echo "=========================================================="
-          echo "job ${{ matrix.run }}: heap OOM reproduced in ${REPRODUCED}/${ITERATIONS} runs"
+          echo "job ${{ matrix.run }}: heap OOM in ${REPRODUCED}/${ITERATIONS} runs, ${FAILED}/${ITERATIONS} iterations non-zero"
           echo "=========================================================="
+
+          if [ "${{ inputs.expect }}" = "pass" ]; then
+            # fix-verification run: any OOM, or any failing iteration, is a regression
+            if [ "$REPRODUCED" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
+              echo "::error title=Fix did not hold::${REPRODUCED} OOM(s) and ${FAILED} failing iteration(s) out of ${ITERATIONS} at xmx=${XMX:-768m}."
+              exit 1
+            fi
+            echo "::notice title=Fix verified::${ITERATIONS}/${ITERATIONS} clean at xmx=${XMX:-768m}, no OOM."
+            exit 0
+          fi
+
+          # repro run: not seeing the OOM is the failure
           if [ "$REPRODUCED" -eq 0 ]; then
             echo "::error title=Not reproduced::No OOM in ${ITERATIONS} runs. Lower the xmx input and retry."
             exit 1

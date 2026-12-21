@@ -22,6 +22,9 @@ import org.apache.flink.core.memory.MemorySegment;
 import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.runtime.io.network.netty.NettyBufferPool;
 
+import org.apache.flink.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.flink.shaded.netty4.io.netty.util.internal.PlatformDependent;
+
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
@@ -32,8 +35,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Tests for the {@link NetworkBuffer} class. */
 class NetworkBufferTest extends AbstractByteBufTest {
 
-    /** Upper limit for the max size that is sufficient for all the tests. */
-    private static final int MAX_CAPACITY_UPPER_BOUND = 64 * 1024 * 1024;
+    /**
+     * Segment size used when the caller did not ask for a specific maximum capacity.
+     *
+     * <p>A {@link NetworkBuffer} is backed by a fixed {@link MemorySegment}, so its maximum
+     * capacity has to be allocated up front. {@link AbstractByteBufTest#newBuffer(int)} passes
+     * {@link Integer#MAX_VALUE} because Netty's own buffers grow lazily and an unbounded ceiling
+     * costs them nothing; that value cannot be honoured literally here. This bound replaces it, and
+     * only needs to leave head room for the tests that grow a buffer past its initial capacity -
+     * the largest of those needs a few kilobytes. Tests needing more pass an explicit maximum
+     * capacity, which is honoured exactly; see {@link #testInternalNioBuffer()}.
+     */
+    private static final int DEFAULT_MAX_CAPACITY = 64 * 1024;
 
     private static final NettyBufferPool NETTY_BUFFER_POOL = new NettyBufferPool(1);
 
@@ -69,9 +82,11 @@ class NetworkBufferTest extends AbstractByteBufTest {
      */
     private static NetworkBuffer newBuffer(
             int length, int maxCapacity, boolean isBuffer, BufferRecycler recycler) {
-        final MemorySegment segment =
-                MemorySegmentFactory.allocateUnpooledSegment(
-                        Math.min(maxCapacity, MAX_CAPACITY_UPPER_BOUND));
+        // An explicit maximum capacity is honoured exactly; only the unbounded default coming from
+        // AbstractByteBufTest#newBuffer(int) is replaced, since it cannot be allocated literally.
+        final int segmentSize =
+                maxCapacity == Integer.MAX_VALUE ? DEFAULT_MAX_CAPACITY : maxCapacity;
+        final MemorySegment segment = MemorySegmentFactory.allocateUnpooledSegment(segmentSize);
 
         Buffer.DataType dataType =
                 isBuffer ? Buffer.DataType.DATA_BUFFER : Buffer.DataType.EVENT_BUFFER;
@@ -83,6 +98,46 @@ class NetworkBufferTest extends AbstractByteBufTest {
         assertThat(buffer.readerIndex()).isZero();
         assertThat(buffer.writerIndex()).isZero();
         return buffer;
+    }
+
+    /**
+     * Overrides {@link AbstractByteBufTest#testInternalNioBuffer()}, the only test in the hierarchy
+     * that grows a buffer past {@link #DEFAULT_MAX_CAPACITY}.
+     *
+     * <p>The inherited version obtains its buffer from {@link AbstractByteBufTest#newBuffer(int)},
+     * which is {@code final} and always requests an unbounded maximum capacity, so there is no way
+     * for it to ask for the 64 MiB it needs. This version requests the required maximum capacity
+     * explicitly and is otherwise identical, keeping the large-buffer coverage without forcing
+     * every other test in the suite to allocate a 64 MiB segment.
+     */
+    @Test
+    @Override
+    void testInternalNioBuffer() {
+        testInternalNioBuffer(128);
+        testInternalNioBuffer(1024);
+        testInternalNioBuffer(4 * 1024);
+        testInternalNioBuffer(64 * 1024);
+        testInternalNioBuffer(32 * 1024 * 1024);
+        testInternalNioBuffer(64 * 1024 * 1024);
+    }
+
+    private void testInternalNioBuffer(int a) {
+        ByteBuf buffer = newBuffer(2, Math.max(a, DEFAULT_MAX_CAPACITY));
+        ByteBuffer buf = buffer.internalNioBuffer(buffer.readerIndex(), 1);
+        assertThat(buf.remaining()).isOne();
+
+        byte[] data = new byte[a];
+        PlatformDependent.threadLocalRandom().nextBytes(data);
+        buffer.writeBytes(data);
+
+        buf = buffer.internalNioBuffer(buffer.readerIndex(), a);
+        assertThat(buf.remaining()).isEqualTo(a);
+
+        for (int i = 0; i < a; i++) {
+            assertThat(buf.get()).isEqualTo(data[i]);
+        }
+        assertThat(buf.hasRemaining()).isFalse();
+        buffer.release();
     }
 
     @Test
