@@ -84,7 +84,7 @@ on:
         type: choice
         options: ["class", "module"]
       xmx:
-        description: "Value for -Dflink.XmxUnitTest. 256m reproduces the OOM reliably for scope=class. Leave EMPTY to keep the pom default of 768m (required for a faithful scope=module run)."
+        description: "Value for -Dflink.XmxUnitTest, always passed through explicitly. 768m is the pom default and what CI uses. 256m reproduces the OOM reliably but is also below what testInternalNioBuffer needs (~128 MiB); 384m is the cleaner control - still fatal to the 448 MiB bug, with head room for everything else. Do NOT leave this blank: workflow_dispatch substitutes the default below, it does not mean 'unset'."
         default: "256m"
         type: string
       expect:
